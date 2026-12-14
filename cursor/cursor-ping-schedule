@@ -15,6 +15,7 @@
 CONF="${CURSOR_PING_CONF:-/Library/Application Support/studio-light/config}"
 PING="${CURSOR_PING_BIN:-$HOME/bin/cursor-ping}"
 STATE="${CURSOR_PING_STATE:-$HOME/.cursor/ping-schedule-state}"
+MODE_FILE="${CURSOR_PING_MODE:-/Users/Shared/mac-quiet/mode}"   # mac-quiet asleep/awake; overrides the hours
 OLD_STATE="$HOME/.cursor/ping-schedule-period"   # from the first version, which didn't sync at start
 LABEL="local.cursor-ping-schedule"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
@@ -41,8 +42,11 @@ conf_get() { awk -v k="$1" '$1 == k { print $2; exit }' "$CONF" 2>/dev/null; }
 
 # Sets OFF, ON and PERIOD (on/off) from the config and the clock; fails if the config is unusable.
 read_hours() {
-  local offm onm now
+  local offm onm now m
   OFF=$(conf_get off); ON=$(conf_get on)
+  # When mac-quiet's mode file says asleep/awake, that decides instead of the clock (sounds off while asleep).
+  m=$(head -n1 "$MODE_FILE" 2>/dev/null | tr -d '[:space:]')
+  case "$m" in asleep) PERIOD=off; return 0 ;; awake) PERIOD=on; return 0 ;; esac
   offm=$(to_min "$OFF") && onm=$(to_min "$ON") || return 1
   now=$(to_min "${CURSOR_PING_NOW:-$(date +%H:%M)}") || return 1   # CURSOR_PING_NOW is for testing
   if in_off_hours "$now" "$offm" "$onm"; then PERIOD=off; else PERIOD=on; fi

@@ -5,6 +5,10 @@
 #   studio-light                           show status (after setup)
 #   sudo studio-light hours 23:00 08:00    change the off hours ("always" keeps it off)
 #   sudo studio-light uninstall            put the light back to normal and remove everything
+#   sudo bash studio-light.sh upgrade [--follow FILE]
+#                                          rebuild and reinstall from this folder, keeping your config;
+#                                          --follow makes FILE ("asleep"/"awake", e.g. from mac-quiet)
+#                                          decide instead of the hours; --follow none goes back to hours
 #
 # Setup builds a small C tool from led.c, finds out with you which SMC setting turns
 # your Mac's light fully off, then installs a launchd job that checks once a minute
@@ -111,6 +115,8 @@ status() {
   local off on k night day cur
   off=$(conf_get off); on=$(conf_get on)
   echo "Schedule:  light $(describe "$off" "$on")"
+  local fol; fol=$(conf_get follow)
+  if [ -n "$fol" ]; then echo "Follows:   $fol ($(head -n1 "$fol" 2>/dev/null || echo unreadable); asleep = off, awake = on; hours only if it says neither)"; fi
   if in_off_hours "$(to_min "$(date +%H:%M)")" "$(to_min "$off")" "$(to_min "$on")"; then
     echo "Right now: off hours"
   else
@@ -163,6 +169,32 @@ uninstall() {
   rm -f "$PLIST" "$LOG" "$ERRFILE"
   rm -rf "$APP_DIR"
   echo "Removed. The light is back to normal."
+}
+
+upgrade() {
+  [ "$(id -u)" -eq 0 ] || die "run it with sudo:  sudo bash $SELF upgrade $*"
+  [ -f "$CONF" ] || die "studio-light isn't set up yet; run setup first"
+  [ -f "$HERE/led.c" ] || die "led.c has to be next to this script"
+  local follow="" work
+  if [ "${1:-}" = --follow ] && [ $# -eq 2 ]; then follow=$2
+  elif [ $# -ne 0 ]; then die "usage: sudo bash $SELF upgrade [--follow FILE|none]"; fi
+  case "$follow" in "" | none | /*) ;; *) die "--follow needs an absolute path" ;; esac
+  work=$(mktemp -d)
+  xcrun clang -O2 -Wall -o "$work/studio-light-led" "$HERE/led.c" -framework IOKit -framework CoreFoundation \
+    || { rm -rf "$work"; die "the build failed"; }
+  if [ -n "$follow" ]; then
+    awk '$1 != "follow" { print }' "$CONF" > "$work/config"
+    [ "$follow" = none ] || echo "follow $follow" >> "$work/config"
+  else
+    cp "$CONF" "$work/config"
+  fi
+  "$work/studio-light-led" check "$work/config" >/dev/null || { rm -rf "$work"; die "the new config didn't check out; nothing changed"; }
+  install -o 0 -g 0 -m 755 "$work/studio-light-led" "$BIN"
+  install -o 0 -g 0 -m 755 "$SELF" "$SCRIPT"
+  install -o 0 -g 0 -m 644 "$work/config" "$CONF"
+  rm -rf "$work"
+  "$BIN" apply "$CONF" >> "$LOG" 2>&1 || true
+  echo "Upgraded. $("$BIN" check "$CONF")"
 }
 
 # ------------------------------------------------------------------ setup
@@ -451,6 +483,7 @@ case "${1:-status}" in
   status) status ;;
   hours) shift; hours "$@" ;;
   uninstall) uninstall ;;
+  upgrade) shift; upgrade "$@" ;;
   help | -h | --help) sed -n '2,/^$/s/^# \{0,1\}//p' "$0" ;;
   *) sed -n '2,/^$/s/^# \{0,1\}//p' "$0" >&2; exit 64 ;;
 esac

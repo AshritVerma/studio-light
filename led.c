@@ -426,6 +426,7 @@ typedef struct {
 
 typedef struct {
     int off, on;
+    char follow[256]; /* optional: a file whose first word, asleep or awake, overrides the hours */
     unsigned nkeys;
     light_key keys[MAX_KEYS];
 } config;
@@ -448,6 +449,9 @@ static int load_config(const char *path, config *c, char *err, size_t errlen) {
             bad = (c->off = parse_time(tok[1])) < 0;
         } else if (nt == 2 && strcmp(tok[0], "on") == 0) {
             bad = (c->on = parse_time(tok[1])) < 0;
+        } else if (nt == 2 && strcmp(tok[0], "follow") == 0) {
+            bad = tok[1][0] != '/' || strlen(tok[1]) >= sizeof c->follow;
+            if (!bad) strcpy(c->follow, tok[1]);
         } else if (nt == 3 && is_light_key(tok[0]) && c->nkeys < MAX_KEYS) {
             light_key *k = &c->keys[c->nkeys];
             unsigned a, b;
@@ -469,6 +473,21 @@ static int load_config(const char *path, config *c, char *err, size_t errlen) {
 static int in_off_hours(int now, int off, int on) {
     if (off == on) return 1;
     return off < on ? (now >= off && now < on) : (now >= off || now < on);
+}
+
+/* 1 = asleep (light off), 0 = awake, -1 = no usable answer (fall back to the hours). Only the first word
+ * is read, and it can only pick between the two values already in the config. */
+static int followed_mode(const config *c) {
+    if (!c->follow[0]) return -1;
+    FILE *f = fopen(c->follow, "r");
+    if (!f) return -1;
+    char w[16] = "";
+    int n = fscanf(f, "%15s", w);
+    fclose(f);
+    if (n != 1) return -1;
+    if (strcmp(w, "asleep") == 0) return 1;
+    if (strcmp(w, "awake") == 0) return 0;
+    return -1;
 }
 
 static int now_minutes(void) {
@@ -517,8 +536,8 @@ static int cmd_check(const char *path) {
     config c;
     char err[600];
     if (load_config(path, &c, err, sizeof err)) return fail("%s", err);
-    printf("ok: off %d:%02d, on %d:%02d, %u key%s\n", c.off / 60, c.off % 60, c.on / 60, c.on % 60, c.nkeys,
-           c.nkeys == 1 ? "" : "s");
+    printf("ok: off %d:%02d, on %d:%02d, %u key%s%s%s\n", c.off / 60, c.off % 60, c.on / 60, c.on % 60, c.nkeys,
+           c.nkeys == 1 ? "" : "s", c.follow[0] ? ", follows " : "", c.follow);
     return 0;
 }
 
@@ -537,7 +556,8 @@ static int cmd_apply(const char *path) {
     if (!is_root()) return fail_once("apply needs root (launchd runs it as root)");
     if (smc_open()) return fail_once("can't open the SMC");
 
-    int off_hours = in_off_hours(now_minutes(), c.off, c.on);
+    int followed = followed_mode(&c);
+    int off_hours = followed >= 0 ? followed : in_off_hours(now_minutes(), c.off, c.on);
     for (unsigned i = 0; i < c.nkeys; i++) {
         const light_key *k = &c.keys[i];
         const unsigned char *want = off_hours ? k->night : k->day;

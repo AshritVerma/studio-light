@@ -1,0 +1,171 @@
+#!/bin/bash
+# mac-quiet: makes the Mac completely silent while you're asleep, and puts the sound back when you wake.
+#
+#   mac-quiet asleep     go quiet now and stay quiet (every speaker muted, alert volume 0, Cursor sounds off,
+#                        front light off where studio-light follows the mode file)
+#   mac-quiet awake      put back exactly what mac-quiet changed
+#   mac-quiet enforce    what the LaunchAgent runs every 10 s: re-applies the current mode
+#   mac-quiet status     mode, every output device, alert volume, Cursor sounds, light
+#   mac-quiet install    install audioctl + the LaunchAgent (local.mac-quiet)
+#
+# Calls still work: phone calls answered or placed through the Mac (callpilot) run over the BlackHole
+# devices, which are never muted, and nothing is touched while ~/.callpilot/call-audio.json says a live call
+# owns the audio. The ringtone, notifications, alerts and every app play to muted speakers, so you hear none
+# of it. Devices that can't be muted (most HDMI/DisplayPort monitors) are moved off: output and alert sounds
+# go to the Mac's own (muted) speakers until you're awake again.
+set -u
+MODE_DIR=/Users/Shared/mac-quiet
+MODE_FILE=$MODE_DIR/mode               # "asleep" or "awake"; world-readable so studio-light (root) can follow it
+STATE=$HOME/.mac-quiet                 # what we changed, so awake undoes only that
+AUDIOCTL=${MAC_QUIET_AUDIOCTL:-$HOME/bin/audioctl}
+SW=/opt/homebrew/bin/SwitchAudioSource
+MARKER=$HOME/.callpilot/call-audio.json
+LOG=$HOME/Library/Logs/mac-quiet.log
+LABEL=local.mac-quiet
+PLIST=$HOME/Library/LaunchAgents/$LABEL.plist
+HERE=$(cd "$(dirname "$0")" && pwd)
+
+# One at a time: the 10-second enforce must never run half of "asleep" while "awake" is undoing it.
+case "${1:-}" in
+  asleep|sleep|awake|wake|enforce)
+    if [ -z "${MAC_QUIET_LOCKED:-}" ]; then
+      mkdir -p "$STATE"
+      MAC_QUIET_LOCKED=1 exec /usr/bin/lockf -k -t 60 "$STATE/.lock" /bin/bash "$0" "$@"
+    fi ;;
+esac
+
+stamp() { date '+%Y-%m-%d %H:%M:%S'; }
+log() { echo "$(stamp) $*" >> "$LOG"; }
+mode() { head -n1 "$MODE_FILE" 2>/dev/null | tr -d '[:space:]'; }
+osa() { /usr/bin/osascript -e "$1" 2>/dev/null; }
+
+call_live() {  # a callpilot call owns the audio right now
+  [ -f "$MARKER" ] || return 1
+  local pid
+  pid=$(/usr/bin/plutil -extract pid raw -o - "$MARKER" 2>/dev/null || sed -n 's/.*"pid": *\([0-9]*\).*/\1/p' "$MARKER")
+  [ -n "${pid:-}" ] && [ "$pid" -gt 0 ] && kill -0 "$pid" 2>/dev/null
+}
+
+set_mode() {
+  mkdir -p "$MODE_DIR" "$STATE"
+  chmod 755 "$MODE_DIR" 2>/dev/null
+  printf '%s\n' "$1" > "$MODE_FILE.tmp" && chmod 644 "$MODE_FILE.tmp" && mv -f "$MODE_FILE.tmp" "$MODE_FILE"
+}
+
+# A device we can silence: the Mac's own speakers (or any non-BlackHole device with a mute control).
+quiet_sink() {
+  "$AUDIOCTL" list | awk -F'\t' '$1 !~ /^BlackHole/ && $2 != "-" { print $1 }' |
+    awk '/Speakers$/ { print; found=1; exit } { if (!first) first=$0 } END { if (!found && first) print first }'
+}
+
+go_quiet() {
+  call_live && return 0
+  local name m v sink out sys alert
+  mkdir -p "$STATE"
+  # 1. mute every output device that has a mute control (BlackHole excepted: calls run over it)
+  while IFS=$'\t' read -r name m v; do
+    case "$name" in BlackHole*) continue ;; esac
+    if [ "$m" = 0 ]; then
+      if "$AUDIOCTL" mute "$name"; then
+        grep -qxF "$name" "$STATE/muted" 2>/dev/null || echo "$name" >> "$STATE/muted"
+        log "muted $name"
+      fi
+    fi
+  done < <("$AUDIOCTL" list)
+  # 2. move output / alert sounds off devices that can't be muted
+  sink=$(quiet_sink)
+  if [ -n "$sink" ]; then
+    out=$("$SW" -c -t output 2>/dev/null); sys=$("$SW" -c -t system 2>/dev/null)
+    if [ -n "$out" ] && [[ "$out" != BlackHole* ]] && [ "$out" != "$sink" ] &&
+       "$AUDIOCTL" list | awk -F'\t' -v n="$out" '$1 == n && $2 == "-" { f=1 } END { exit !f }'; then
+      [ -f "$STATE/output_was" ] || echo "$out" > "$STATE/output_was"
+      "$SW" -t output -s "$sink" >/dev/null 2>&1 && log "output $out (can't mute) -> $sink"
+    fi
+    if [ -n "$sys" ] && [[ "$sys" != BlackHole* ]] && [ "$sys" != "$sink" ] &&
+       "$AUDIOCTL" list | awk -F'\t' -v n="$sys" '$1 == n && $2 == "-" { f=1 } END { exit !f }'; then
+      [ -f "$STATE/system_was" ] || echo "$sys" > "$STATE/system_was"
+      "$SW" -t system -s "$sink" >/dev/null 2>&1 && log "alert sounds $sys (can't mute) -> $sink"
+    fi
+  fi
+  # 3. alert volume to 0
+  alert=$(osa 'alert volume of (get volume settings)')
+  if [ -n "$alert" ] && [ "$alert" != 0 ] && [ "$alert" != "missing value" ]; then
+    [ -f "$STATE/alert_was" ] || echo "$alert" > "$STATE/alert_was"
+    osa 'set volume alert volume 0' >/dev/null && log "alert volume $alert -> 0"
+  fi
+}
+
+undo_quiet() {
+  call_live && return 0
+  local name was cur
+  if [ -f "$STATE/output_was" ]; then
+    was=$(cat "$STATE/output_was"); cur=$("$SW" -c -t output 2>/dev/null)
+    if [[ "$cur" != BlackHole* ]]; then
+      "$SW" -a -t output 2>/dev/null | grep -qxF "$was" && "$SW" -t output -s "$was" >/dev/null 2>&1 && log "output back to $was"
+      rm -f "$STATE/output_was"
+    fi
+  fi
+  if [ -f "$STATE/system_was" ]; then
+    was=$(cat "$STATE/system_was")
+    "$SW" -a -t output 2>/dev/null | grep -qxF "$was" && "$SW" -t system -s "$was" >/dev/null 2>&1 && log "alert sounds back to $was"
+    rm -f "$STATE/system_was"
+  fi
+  if [ -f "$STATE/muted" ]; then
+    while IFS= read -r name; do
+      [ -n "$name" ] && "$AUDIOCTL" unmute "$name" 2>/dev/null && log "unmuted $name"
+    done < "$STATE/muted"
+    rm -f "$STATE/muted"
+  fi
+  if [ -f "$STATE/alert_was" ]; then
+    was=$(cat "$STATE/alert_was")
+    osa "set volume alert volume $was" >/dev/null && log "alert volume back to $was"
+    rm -f "$STATE/alert_was"
+  fi
+}
+
+cursor_sync() { [ -x "$HOME/bin/cursor-ping-schedule" ] && "$HOME/bin/cursor-ping-schedule" sync >/dev/null 2>&1; }
+
+summary() {
+  local devs alert cur light
+  devs=$("$AUDIOCTL" list 2>/dev/null | awk -F'\t' '$1 !~ /^BlackHole/ && $1 !~ /MultiOutput/ {
+           s = ($2 == "1") ? "muted" : ($2 == "0" ? "ON" : "no control"); printf "%s%s %s", sep, $1, s; sep=", " }')
+  alert=$(osa 'alert volume of (get volume settings)')
+  cur=$([ -e "$HOME/.cursor/ping-off" ] && echo off || echo on)
+  light=$(/usr/local/bin/studio-light 2>/dev/null | sed -n 's/^Key: *[A-Z0-9]* is \([0-9a-f]*\).*/\1/p' | head -1)
+  case "$light" in 0000|00) light=off ;; "") light=? ;; *) light=on ;; esac
+  echo "mode=$(mode) output=$("$SW" -c -t output 2>/dev/null) | $devs | alert=$alert cursor=$cur light=$light"
+}
+
+install_agent() {
+  mkdir -p "$HOME/bin" "$(dirname "$PLIST")" "$(dirname "$LOG")"
+  xcrun clang -O2 -Wall -framework CoreAudio -framework CoreFoundation -o "$HOME/bin/audioctl.new" "$HERE/audioctl.c" &&
+    mv -f "$HOME/bin/audioctl.new" "$HOME/bin/audioctl" || { echo "audioctl build failed"; return 1; }
+  [ "$HERE/mac-quiet" -ef "$HOME/bin/mac-quiet" ] || install -m 755 "$HERE/mac-quiet" "$HOME/bin/mac-quiet"
+  cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/bash</string><string>$HOME/bin/mac-quiet</string><string>enforce</string></array>
+  <key>StartInterval</key><integer>10</integer>
+  <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardOutPath</key><string>$LOG</string>
+  <key>StandardErrorPath</key><string>$LOG</string>
+</dict>
+</plist>
+EOF
+  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null
+  launchctl bootstrap "gui/$(id -u)" "$PLIST" && echo "installed; $(summary)"
+}
+
+case "${1:-status}" in
+  asleep|sleep) set_mode asleep; go_quiet; cursor_sync; log "mode asleep"; summary ;;
+  awake|wake)   set_mode awake; undo_quiet; cursor_sync; log "mode awake"; summary ;;
+  enforce)      case "$(mode)" in asleep) go_quiet ;; awake) undo_quiet ;; esac ;;
+  status)       summary ;;
+  install)      install_agent ;;
+  *) sed -n '2,/^set -u/s/^# \{0,1\}//p' "$0" | sed '$d'; exit 64 ;;
+esac

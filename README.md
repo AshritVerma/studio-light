@@ -65,3 +65,32 @@ start with `LS`.
 
 If setup can't find a setting that turns the light off, it changes nothing and leaves
 its findings in `studio-light-report.txt` next to the script.
+
+## Asleep / awake instead of the clock (mac-quiet)
+
+`quiet/mac-quiet` makes the Mac completely silent while you sleep and puts everything back when you wake:
+
+```
+quiet/mac-quiet install     # builds quiet/audioctl.c into ~/bin/audioctl, installs ~/bin/mac-quiet + a LaunchAgent
+mac-quiet asleep            # every speaker muted, alert volume 0, Cursor sounds off, light off
+mac-quiet awake             # undoes exactly what it changed
+mac-quiet status
+```
+
+- It writes the mode to `/Users/Shared/mac-quiet/mode`. A LaunchAgent (`local.mac-quiet`) re-applies it
+  every 10 s, so a plugged-in device, an app unmuting itself or a restart can't make noise.
+- Every output device with a mute control is muted. Ones without (most HDMI/DisplayPort monitors) are moved
+  off: output and alert sounds go to the Mac's own muted speakers until awake.
+- The BlackHole devices are never muted, and nothing is touched while a phone call through the Mac owns the
+  audio (`~/.callpilot/call-audio.json` with a live pid), so calls can still be answered and placed: you
+  just don't hear the ringtone or anything else.
+- `cursor-ping-schedule` follows the same file (sounds off while asleep) and falls back to the hours when
+  the file says neither.
+- The front light follows it too once the light tool is upgraded (one-time, needs your password):
+
+  ```
+  sudo bash studio-light.sh upgrade --follow /Users/Shared/mac-quiet/mode
+  ```
+
+  `asleep` = light off, `awake` = light on; the hours apply only if the file says neither.
+  `--follow none` goes back to the hours.
