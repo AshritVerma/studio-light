@@ -4,6 +4,8 @@
 #   mac-quiet asleep     go quiet now and stay quiet (every speaker muted, alert volume 0, Cursor sounds off,
 #                        front light off where studio-light follows the mode file)
 #   mac-quiet awake      put back exactly what mac-quiet changed
+#   mac-quiet music [DEVICE]  one-time exception while asleep: play sound out of DEVICE (default: the
+#                        monitor, e.g. LG ULTRAGEAR+) until the next asleep/awake. Alert sounds stay muted.
 #   mac-quiet enforce    what the LaunchAgent runs every 10 s: re-applies the current mode
 #   mac-quiet status     mode, every output device, alert volume, Cursor sounds, light
 #   mac-quiet install    install audioctl + the LaunchAgent (local.mac-quiet)
@@ -27,7 +29,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 
 # One at a time: the 10-second enforce must never run half of "asleep" while "awake" is undoing it.
 case "${1:-}" in
-  asleep|sleep|awake|wake|enforce)
+  asleep|sleep|awake|wake|enforce|music)
     if [ -z "${MAC_QUIET_LOCKED:-}" ]; then
       mkdir -p "$STATE"
       MAC_QUIET_LOCKED=1 exec /usr/bin/lockf -k -t 60 "$STATE/.lock" /bin/bash "$0" "$@"
@@ -161,10 +163,23 @@ EOF
   launchctl bootstrap "gui/$(id -u)" "$PLIST" && echo "installed; $(summary)"
 }
 
+# One-time exception: sound out of one device until the next asleep/awake switch.
+music() {
+  local dev=${1:-}
+  [ -n "$dev" ] || dev=$("$AUDIOCTL" list | awk -F'\t' '$1 !~ /^BlackHole/ && $1 !~ /MultiOutput/ && $2 == "-" { print $1; exit }')
+  [ -n "$dev" ] || { echo "no output device given or found"; exit 1; }
+  mkdir -p "$STATE"; echo "$dev" > "$STATE/music"
+  "$AUDIOCTL" unmute "$dev" 2>/dev/null
+  "$SW" -t output -s "$dev" >/dev/null 2>&1 || { echo "couldn't switch to $dev"; exit 1; }
+  log "music exception: output -> $dev until next asleep/awake"
+  echo "music: sound out of $dev until your next asleep/awake (alert sounds stay muted)"
+}
+
 case "${1:-status}" in
-  asleep|sleep) set_mode asleep; go_quiet; cursor_sync; log "mode asleep"; summary ;;
-  awake|wake)   set_mode awake; undo_quiet; cursor_sync; log "mode awake"; summary ;;
-  enforce)      case "$(mode)" in asleep) go_quiet ;; awake) undo_quiet ;; esac ;;
+  asleep|sleep) rm -f "$STATE/music"; set_mode asleep; go_quiet; cursor_sync; log "mode asleep"; summary ;;
+  awake|wake)   rm -f "$STATE/music"; set_mode awake; undo_quiet; cursor_sync; log "mode awake"; summary ;;
+  music)        shift; music "${1:-}" ;;
+  enforce)      case "$(mode)" in asleep) [ -f "$STATE/music" ] || go_quiet ;; awake) undo_quiet ;; esac ;;
   status)       summary ;;
   install)      install_agent ;;
   *) sed -n '2,/^set -u/s/^# \{0,1\}//p' "$0" | sed '$d'; exit 64 ;;
